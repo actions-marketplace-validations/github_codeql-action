@@ -1,7 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
 
-import * as core from "@actions/core";
 import * as toolrunner from "@actions/exec/lib/toolrunner";
 import * as github from "@actions/github";
 import * as io from "@actions/io";
@@ -15,9 +14,11 @@ import {
   isSelfHostedRunner,
 } from "./actions-util";
 import { GitHubApiDetails } from "./api-client";
+import { CODEQL_VERSION_NO_CREDENTIALS_IN_FILES } from "./cli/version";
 import { CodeQL, setupCodeQL } from "./codeql";
 import * as configUtils from "./config-utils";
-import { EnvVar } from "./environment";
+import { DocUrl } from "./doc-url";
+import { EnvVar, exportEnvVar } from "./environment";
 import {
   CodeQLDefaultVersionInfo,
   Feature,
@@ -40,6 +41,7 @@ export async function initCodeQL(
   variant: util.GitHubVariant,
   defaultCliVersion: CodeQLDefaultVersionInfo,
   rawLanguages: string[] | undefined,
+  otherLanguagePacksReason: string | undefined,
   useOverlayAwareDefaultCliVersion: boolean,
   features: FeatureEnablement,
   logger: Logger,
@@ -58,6 +60,7 @@ export async function initCodeQL(
       variant,
       defaultCliVersion,
       rawLanguages,
+      otherLanguagePacksReason,
       useOverlayAwareDefaultCliVersion,
       features,
       logger,
@@ -409,5 +412,34 @@ export function logFileCoverageOnPrsDeprecationWarning(logger: Logger): void {
   }
 
   logger.warning(message);
-  core.exportVariable(EnvVar.DID_LOG_FILE_COVERAGE_ON_PRS_DEPRECATION, "true");
+  exportEnvVar(EnvVar.DID_LOG_FILE_COVERAGE_ON_PRS_DEPRECATION, "true");
+}
+
+/**
+ * Logs a warning if the CodeQL CLI is older than `CODEQL_VERSION_NO_CREDENTIALS_IN_FILES`, unless
+ * the `CODEQL_ACTION_SUPPRESS_GHSA_R4RR_X8P7_QV2X_WARNING` environment variable is set to `true`.
+ */
+export async function warnIfCodeQLMayWriteCredentialsToFiles(
+  action: ActionState<["Logger", "ReadOnlyEnv"]>,
+  codeql: CodeQL,
+): Promise<void> {
+  if (
+    action.env.getOptional(EnvVar.SUPPRESS_GHSA_R4RR_X8P7_QV2X_WARNING) ===
+      "true" ||
+    (await codeql.isVersionAtLeast(CODEQL_VERSION_NO_CREDENTIALS_IN_FILES))
+  ) {
+    return;
+  }
+  action.logger.warning([
+    `CodeQL CLI versions before ${CODEQL_VERSION_NO_CREDENTIALS_IN_FILES} may expose credentials`,
+    "to later steps in the job or write them to files on the runner if you use the 'registries'",
+    "or 'external-repository-token' inputs of the 'init' action or set the CODEQL_REGISTRIES_AUTH",
+    "or CODEQL_EXTERNAL_REPOSITORY_TOKEN environment variables.",
+    `Update to CodeQL CLI ${CODEQL_VERSION_NO_CREDENTIALS_IN_FILES} or later.`,
+    "If you have specified the CLI version using the 'tools' input of the 'init' action, you can",
+    "remove this input to use the default version.",
+    `To suppress this warning, set the ${EnvVar.SUPPRESS_GHSA_R4RR_X8P7_QV2X_WARNING} environment`,
+    "variable to 'true'.",
+    `For more information, see ${DocUrl.GHSA_R4RR_X8P7_QV2X}`,
+  ]);
 }

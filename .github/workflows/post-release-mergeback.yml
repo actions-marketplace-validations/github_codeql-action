@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       baseBranch:
-        description: 'The base branch to merge into'
+        description: "The base branch to merge into"
         default: main
         required: false
 
@@ -24,9 +24,16 @@ defaults:
 
 jobs:
   merge-back:
-    runs-on: ubuntu-latest
-    environment: Automation
-    if: github.repository == 'github/codeql-action'
+    runs-on: ubuntu-26.04
+    # Only use the Automation app in github/codeql-action. Other repositories use `GITHUB_TOKEN`,
+    # which can only write to the repository the workflow runs in.
+    environment: ${{ github.repository == 'github/codeql-action' && 'Automation' || '' }}
+    # Don't make releases from forks or other copies of the repository unless they opt in. Manual
+    # dispatches can run on any branch, so also check that this is a release branch.
+    if: >-
+      (github.repository == 'github/codeql-action' ||
+      vars.CODEQL_ACTION_ENABLE_RELEASE_WORKFLOWS == 'true') &&
+      startsWith(github.ref, 'refs/heads/releases/v')
     env:
       BASE_BRANCH: "${{ github.event.inputs.baseBranch || 'main' }}"
       HEAD_BRANCH: "${{ github.head_ref || github.ref }}"
@@ -41,16 +48,16 @@ jobs:
 
       - name: Dump GitHub context
         env:
-          GITHUB_CONTEXT: '${{ toJson(github) }}'
+          GITHUB_CONTEXT: "${{ toJson(github) }}"
         run: echo "${GITHUB_CONTEXT}"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0  # ensure we have all tags and can push commits
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+          fetch-depth: 0 # ensure we have all tags and can push commits
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          cache: 'npm'
+          cache: "npm"
 
       - name: Install JavaScript dependencies
         run: npm ci
@@ -134,7 +141,8 @@ jobs:
           echo "::endgroup::"
 
       - name: Generate token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        if: github.repository == 'github/codeql-action'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app-token
         with:
           app-id: ${{ vars.AUTOMATION_APP_ID }}
@@ -145,7 +153,7 @@ jobs:
         env:
           PARTIAL_CHANGELOG: "${{ runner.temp }}/partial_changelog.md"
           VERSION: "${{ steps.getVersion.outputs.version }}"
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
         run: |
           # Do not mark this release as latest. The most recent CLI release must be marked as latest.
           gh release create \

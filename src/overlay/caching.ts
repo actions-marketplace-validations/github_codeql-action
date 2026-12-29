@@ -1,16 +1,14 @@
 import * as fs from "fs";
+import * as path from "path";
 
 import * as actionsCache from "@actions/cache";
 import * as semver from "semver";
 
-import {
-  getRequiredInput,
-  getWorkflowRunAttempt,
-  getWorkflowRunID,
-} from "../actions-util";
+import { getWorkflowRunAttempt, getWorkflowRunID } from "../actions-util";
 import { getAutomationID, listActionsCaches } from "../api-client";
 import { createCacheKeyHash } from "../caching-utils";
 import { type CodeQL } from "../codeql";
+import { type ActionConfig } from "../config/action-config";
 import { type Config } from "../config-utils";
 import { getCommitOid } from "../git-utils";
 import { type Language, parseBuiltInLanguage } from "../languages";
@@ -19,6 +17,7 @@ import {
   CleanupLevel,
   getBaseDatabaseOidsFilePath,
   getCodeQLDatabasePath,
+  getEnv,
   getErrorMessage,
   isInTestMode,
   tryGetFolderBytes,
@@ -45,7 +44,7 @@ const OVERLAY_BASE_DATABASE_MAX_UPLOAD_SIZE_BYTES =
   OVERLAY_BASE_DATABASE_MAX_UPLOAD_SIZE_MB * 1_000_000;
 
 // Constants for database caching
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2;
 const CACHE_PREFIX = "codeql-overlay-base-database";
 
 // The purpose of this ten-minute limit is to guard against the possibility
@@ -107,12 +106,13 @@ async function checkOverlayBaseDatabase(
  * Uploads the overlay-base database to the GitHub Actions cache. If conditions
  * for uploading are not met, the function does nothing and returns false.
  *
- * This function uses the `checkout_path` input to determine the repository path
+ * This function uses the `checkoutPath` to determine the repository path
  * and works only when called from `analyze` or `upload-sarif`.
  *
  * @param codeql The CodeQL instance
  * @param config The configuration object
  * @param logger The logger instance
+ * @param checkoutPath The path at which the repository is checked out at.
  * @returns A promise that resolves to true if the upload was performed and
  * successfully completed, or false otherwise
  */
@@ -120,6 +120,7 @@ export async function cleanupAndUploadOverlayBaseDatabaseToCache(
   codeql: CodeQL,
   config: Config,
   logger: Logger,
+  checkoutPath: string,
 ): Promise<boolean> {
   const overlayDatabaseMode = config.overlayDatabaseMode;
   if (overlayDatabaseMode !== OverlayDatabaseMode.OverlayBase) {
@@ -180,7 +181,6 @@ export async function cleanupAndUploadOverlayBaseDatabaseToCache(
   }
 
   const codeQlVersion = (await codeql.getVersion()).version;
-  const checkoutPath = getRequiredInput("checkout_path");
   const cacheSaveKey = await getCacheSaveKey(
     config,
     codeQlVersion,
@@ -194,7 +194,13 @@ export async function cleanupAndUploadOverlayBaseDatabaseToCache(
   try {
     const cacheId = await waitForResultWithTimeLimit(
       MAX_CACHE_OPERATION_MS,
-      actionsCache.saveCache([dbLocation], cacheSaveKey),
+      actionsCache.saveCache(
+        // @actions/cache derives the cache version from these paths. If
+        // restoreCache uses different paths, it won't find this database
+        // even if the cache key matches.
+        getCachePaths(config),
+        cacheSaveKey,
+      ),
       () => {},
     );
     if (cacheId === undefined) {
@@ -291,9 +297,11 @@ export async function downloadOverlayBaseDatabaseFromCache(
       // of a hung cache service, not just slow download speed.
       MAX_CACHE_OPERATION_MS,
       actionsCache.restoreCache(
-        [dbLocation],
+        // These paths must match saveCache's or @actions/cache will look for
+        // a different cache version and miss the saved database.
+        getCachePaths(config),
         cacheRestoreKeyPrefix,
-        undefined,
+        [cacheRestoreKeyPrefix],
         {
           // Azure SDK download (which is the default) uses 128MB segments; see
           // https://github.com/actions/toolkit/blob/main/packages/cache/README.md.
@@ -358,6 +366,34 @@ export async function downloadOverlayBaseDatabaseFromCache(
 }
 
 /**
+ * Returns the path patterns for caching the base database OIDs file and the
+ * configured language databases, excluding each database's top-level `log`,
+ * `temp`, and `working` directories.
+ */
+export function getCachePaths(
+  config: ActionConfig<"dbLocation" | "languages">,
+): string[] {
+  // Sort a copy of config.languages so the cache version doesn't depend on
+  // the order in which the languages were configured.
+  const sortedLanguages = [...config.languages].sort();
+  return [
+    getBaseDatabaseOidsFilePath(config),
+    ...sortedLanguages.flatMap((language) => {
+      // @actions/cache hashes these patterns into the cache version, so keep
+      // relative db-locations relative across runners. Avoid
+      // getCodeQLDatabasePath, which resolves them against the workspace root.
+      const databasePath = path.join(config.dbLocation, language);
+      return [
+        path.join(databasePath, "*"),
+        `!${path.join(databasePath, "log")}`,
+        `!${path.join(databasePath, "temp")}`,
+        `!${path.join(databasePath, "working")}`,
+      ];
+    }),
+  ];
+}
+
+/**
  * Computes the cache key for saving the overlay-base database to the GitHub
  * Actions cache.
  *
@@ -380,7 +416,7 @@ export async function getCacheSaveKey(
       `Failed to get workflow run ID or attempt ID. Reason: ${getErrorMessage(e)}`,
     );
   }
-  const sha = await getCommitOid(checkoutPath);
+  const sha = await getCommitOid(getEnv(), checkoutPath);
   const restoreKeyPrefix = await getCacheRestoreKeyPrefix(
     config,
     codeQlVersion,

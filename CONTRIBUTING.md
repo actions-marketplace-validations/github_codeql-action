@@ -53,6 +53,7 @@ Here are a few things you can do that will increase the likelihood of your pull 
 - Write tests.
 - Keep your change as focused as possible. If there are multiple changes you would like to make that are not dependent upon each other, consider submitting them as separate pull requests.
 - Write a [good commit message](http://tbaggery.com/2008/04/19/a-note-about-git-commit-messages.html).
+- For user-facing changes, add a change-note file. See [unreleased-change-notes/README.md](unreleased-change-notes/README.md).
 
 ## Releasing (write access required)
 
@@ -69,6 +70,8 @@ Here are a few things you can do that will increase the likelihood of your pull 
     > The release, mergeback, and backport pull requests must always be merged with a merge commit — **never squash or rebase**. The mergeback tags the release using the merge commit of the "Merge main into releases/v3" pull request, so squashing or rebasing breaks tagging and the branch linkage the release automation relies on.
 
 Once the mergeback and backport pull request have been merged, the release is complete.
+
+The "Update release branch" and "Tag release and merge back" workflows also run in repositories that set the `CODEQL_ACTION_ENABLE_RELEASE_WORKFLOWS` Actions variable to `true`, for example to prepare a release in a private copy of this repository. Such a repository needs the `releases/v*` branches and release tags, and must allow GitHub Actions to create pull requests. Start the release from that repository's Actions tab. There, the workflows use `GITHUB_TOKEN` rather than the Automation app, so the backport job fails if it needs to push workflow file content that isn't already in the repository, such as unresolved merge conflicts. The "Rollback release" workflow only runs in `github/codeql-action`.
 
 ## Keeping the PR checks up to date (admin access required)
 

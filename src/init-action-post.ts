@@ -6,59 +6,95 @@
 
 import * as core from "@actions/core";
 
+import { runInActions, type Action, type ActionState } from "./action-common";
 import {
   restoreInputs,
+  getOptionalInput,
   getTemporaryDirectory,
   printDebugLogs,
 } from "./actions-util";
-import { getGitHubVersion } from "./api-client";
+import { getGitHubVersion, wrapApiConfigurationError } from "./api-client";
 import { CachingKind } from "./caching-utils";
 import { getCodeQL } from "./codeql";
-import { type Config, getConfig } from "./config-utils";
+import {
+  hasConfigKey,
+  type AbortedInitConfig,
+  type Config,
+} from "./config/action-config";
+import { getAbortedInitConfig, getConfig } from "./config-utils";
 import * as debugArtifacts from "./debug-artifacts";
 import {
   DependencyCachingUsageReport,
   getDependencyCacheUsage,
 } from "./dependency-caching";
-import { EnvVar } from "./environment";
+import { EnvVar, type ReadOnlyEnv } from "./environment";
 import { initFeatures } from "./feature-flags";
 import * as gitUtils from "./git-utils";
+import type { GitHubVersion } from "./github";
 import * as initActionPostHelper from "./init-action-post-helper";
-import { getActionsLogger } from "./logging";
 import { getRepositoryNwo } from "./repository";
 import {
   StatusReportBase,
   sendStatusReport,
-  sendUnhandledErrorStatusReport,
   createStatusReportBase,
   getActionsStatus,
   ActionName,
   getJobStatusDisplayName,
   JobStatus,
+  supportsCancelledJobStatus,
 } from "./status-report";
+import {
+  deleteTracerEnvironmentFile,
+  deleteTracingScripts,
+} from "./tracer-config";
 import { checkDiskUsage, checkGitHubVersionInRange, wrapError } from "./util";
 
 interface InitPostStatusReport
-  extends StatusReportBase,
+  extends
+    StatusReportBase,
     initActionPostHelper.UploadFailedSarifResult,
     initActionPostHelper.JobStatusReport,
     initActionPostHelper.DependencyCachingUsageReport {}
 
-async function run(startedAt: Date) {
+async function run(action: ActionState<["Base", "Logger", "Env"]>) {
   // To capture errors appropriately, keep as much code within the try-catch as
   // possible, and only use safe functions outside.
+  const logger = action.logger;
 
-  const logger = getActionsLogger();
-  let config: Config | undefined;
+  // These files can contain secrets and may remain if analysis never reached its cleanup.
+  await deleteTracingScripts(logger);
+  await deleteTracerEnvironmentFile(logger);
+
+  let actionsJobStatus: string | undefined;
+  let config: Config | AbortedInitConfig | undefined;
+  let gitHubVersion: GitHubVersion;
   let uploadFailedSarifResult:
-    | initActionPostHelper.UploadFailedSarifResult
-    | undefined;
+    initActionPostHelper.UploadFailedSarifResult | undefined;
   let dependencyCachingUsage: DependencyCachingUsageReport | undefined;
-  try {
-    // Restore inputs from `init` Action.
-    restoreInputs();
 
-    const gitHubVersion = await getGitHubVersion();
+  try {
+    // Read the job status before restoring inputs, since it is provided by the Actions runtime
+    // environment for this step and would otherwise be overwritten by the value that the `init`
+    // Action saw, which is always a success.
+    actionsJobStatus = getOptionalInput("job-status");
+
+    // Restore inputs from `init` Action.
+    restoreInputs(logger);
+
+    const tmpDir = getTemporaryDirectory();
+    config = await getConfig(tmpDir, logger);
+
+    // If we weren't able to read the normal configuration file, the `init` step failed before it could write it.
+    // Try to load the "failed" configuration file instead which may have been written by the `init` step
+    // with a minimal configuration for this post-action.
+    if (config === undefined) {
+      logger.debug(
+        "Will try to load the configuration file from an aborted 'init' step, since there is no regular one.",
+      );
+      config = getAbortedInitConfig(action, tmpDir);
+    }
+
+    gitHubVersion = config?.gitHubVersion ?? (await getGitHubVersion());
     checkGitHubVersionInRange(gitHubVersion, logger);
 
     const repositoryNwo = getRepositoryNwo();
@@ -69,7 +105,6 @@ async function run(startedAt: Date) {
       logger,
     );
 
-    config = await getConfig(getTemporaryDirectory(), logger);
     if (config === undefined) {
       logger.warning(
         "Debugging artifacts are unavailable since the 'init' Action failed before it could produce any.",
@@ -84,6 +119,8 @@ async function run(startedAt: Date) {
         config,
         repositoryNwo,
         features,
+        actionsJobStatus,
+        action.env,
         logger,
       );
 
@@ -92,20 +129,24 @@ async function run(startedAt: Date) {
       // do this under these circumstances to avoid slowing down analyses for PRs
       // and where caching may not be enabled.
       if (
-        (await gitUtils.isAnalyzingDefaultBranch()) &&
+        (await gitUtils.isAnalyzingDefaultBranch(
+          action.env,
+          config.repositoryRoot,
+        )) &&
+        hasConfigKey(config, "dependencyCachingEnabled") &&
         config.dependencyCachingEnabled !== CachingKind.None
       ) {
         dependencyCachingUsage = await getDependencyCacheUsage(logger);
       }
     }
   } catch (unwrappedError) {
-    const error = wrapError(unwrappedError);
+    const error = wrapApiConfigurationError(wrapError(unwrappedError));
     core.setFailed(error.message);
 
     const statusReportBase = await createStatusReportBase(
-      ActionName.InitPost,
+      action.name,
       getActionsStatus(error),
-      startedAt,
+      action.startedAt,
       config,
       await checkDiskUsage(logger),
       logger,
@@ -117,13 +158,18 @@ async function run(startedAt: Date) {
     }
     return;
   }
-  const jobStatus = getFinalJobStatus(config);
+  const jobStatus = getFinalJobStatus(
+    action,
+    config,
+    actionsJobStatus,
+    gitHubVersion,
+  );
   logger.info(`CodeQL job status was ${getJobStatusDisplayName(jobStatus)}.`);
 
   const statusReportBase = await createStatusReportBase(
-    ActionName.InitPost,
+    action.name,
     "success",
-    startedAt,
+    action.startedAt,
     config,
     await checkDiskUsage(logger),
     logger,
@@ -146,34 +192,56 @@ async function run(startedAt: Date) {
  *
  * If the job status has already been set by another step, we use that.
  * Otherwise, we determine the job status based on whether the analyze step
- * completed successfully and whether we have a valid CodeQL config.
+ * completed successfully, whether the job was cancelled, and whether we have a
+ * valid CodeQL config.
+ *
+ * Exported for testing.
+ *
+ * @param actionsJobStatus The status of the job, as reported by the Actions
+ * runtime environment.
+ * @param gitHubVersion The version of the GitHub instance that the status
+ * report is sent to.
  */
-function getFinalJobStatus(config: Config | undefined): JobStatus {
-  const existingJobStatus = getJobStatusFromEnvironment();
+export function getFinalJobStatus(
+  action: ActionState<["Env"]>,
+  config: Partial<Config> | undefined,
+  actionsJobStatus: string | undefined,
+  gitHubVersion: GitHubVersion,
+): JobStatus {
+  const existingJobStatus = getJobStatusFromEnvironment(action.env);
   if (existingJobStatus !== undefined) {
     return existingJobStatus;
   }
 
   let jobStatus: JobStatus;
 
-  if (process.env[EnvVar.ANALYZE_DID_COMPLETE_SUCCESSFULLY] === "true") {
-    core.exportVariable(EnvVar.JOB_STATUS, JobStatus.SuccessStatus);
+  if (
+    action.env.getOptional(EnvVar.ANALYZE_DID_COMPLETE_SUCCESSFULLY) === "true"
+  ) {
+    action.env.export(EnvVar.JOB_STATUS, JobStatus.SuccessStatus);
     jobStatus = JobStatus.SuccessStatus;
+  } else if (
+    actionsJobStatus === "cancelled" &&
+    supportsCancelledJobStatus(gitHubVersion)
+  ) {
+    // The job was cancelled before the analysis completed, and no CodeQL
+    // Action step reported an error.
+    jobStatus = JobStatus.CancelledStatus;
   } else if (config !== undefined) {
     // - We have computed a CodeQL config
     // - Analyze didn't complete successfully
     // - The job status hasn't already been set to Failure/ConfigurationError
     //
     // This means that something along the way failed in a step that is not
-    // owned by the Action, for example a manual build step. We consider this a
-    // configuration error.
+    // owned by the Action, for example a manual build step, or that the job
+    // was cancelled and the GitHub instance isn't known to accept
+    // `JobStatus.CancelledStatus`. We consider this a configuration error.
     jobStatus = JobStatus.ConfigErrorStatus;
   } else {
     // If we didn't manage to compute a CodeQL config, it is unclear at this
     // point why the analyze Action didn't complete.
-    // - One possibility is that the workflow run was cancelled. We could
-    //   consider determining workflow cancellation using the GitHub API, but
-    //   for now we treat all these cases as unknown.
+    // - One possibility is that the job was cancelled and the GitHub instance
+    //   isn't known to accept `JobStatus.CancelledStatus`.
     // - Another possibility is that we're running a workflow that only runs
     //   `init`, for instance a workflow that was created before `setup-codeql`
     //   was available and uses `init` just to set up the CodeQL tools.
@@ -182,7 +250,7 @@ function getFinalJobStatus(config: Config | undefined): JobStatus {
 
   // This shouldn't be necessary, but in the odd case that we run more than one
   // `init` post step, ensure the job status is consistent between them.
-  core.exportVariable(EnvVar.JOB_STATUS, jobStatus);
+  action.env.export(EnvVar.JOB_STATUS, jobStatus);
   return jobStatus;
 }
 
@@ -191,8 +259,8 @@ function getFinalJobStatus(config: Config | undefined): JobStatus {
  *
  * If the job status is invalid, return `UnknownStatus`.
  */
-function getJobStatusFromEnvironment(): JobStatus | undefined {
-  const jobStatusFromEnvironment = process.env[EnvVar.JOB_STATUS];
+function getJobStatusFromEnvironment(env: ReadOnlyEnv): JobStatus | undefined {
+  const jobStatusFromEnvironment = env.getOptional(EnvVar.JOB_STATUS);
 
   if (jobStatusFromEnvironment !== undefined) {
     // Validate the job status from the environment. If it is invalid, return unknown.
@@ -207,18 +275,11 @@ function getJobStatusFromEnvironment(): JobStatus | undefined {
   return undefined;
 }
 
+const initPost: Action = {
+  name: ActionName.InitPost,
+  run,
+};
+
 export async function runWrapper() {
-  const startedAt = new Date();
-  const logger = getActionsLogger();
-  try {
-    await run(startedAt);
-  } catch (error) {
-    core.setFailed(`init post action failed: ${wrapError(error).message}`);
-    await sendUnhandledErrorStatusReport(
-      ActionName.InitPost,
-      startedAt,
-      error,
-      logger,
-    );
-  }
+  return await runInActions(initPost);
 }

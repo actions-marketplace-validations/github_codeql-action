@@ -45,6 +45,7 @@ test.serial(
       requiredInputStub.withArgs("token").returns("fake-token");
       requiredInputStub.withArgs("upload-database").returns("false");
       requiredInputStub.withArgs("output").returns("out");
+      requiredInputStub.withArgs("checkout_path").returns("");
       const optionalInputStub = sinon.stub(actionsUtil, "getOptionalInput");
       optionalInputStub.withArgs("expect-error").returns("false");
       sinon.stub(api, "getGitHubVersion").resolves(gitHubVersion);
@@ -63,6 +64,7 @@ test.serial(
 
       t.assert(
         runFinalizeStub.calledOnceWith(
+          sinon.match.any,
           sinon.match.any,
           sinon.match.any,
           "--threads=-1",
@@ -104,6 +106,7 @@ test.serial(
       requiredInputStub.withArgs("token").returns("fake-token");
       requiredInputStub.withArgs("upload-database").returns("false");
       requiredInputStub.withArgs("output").returns("out");
+      requiredInputStub.withArgs("checkout_path").returns("");
       const optionalInputStub = sinon.stub(actionsUtil, "getOptionalInput");
       optionalInputStub.withArgs("expect-error").returns("false");
       sinon.stub(api, "getGitHubVersion").resolves(gitHubVersion);
@@ -124,6 +127,7 @@ test.serial(
 
       t.assert(
         runFinalizeStub.calledOnceWith(
+          sinon.match.any,
           sinon.match.any,
           sinon.match.any,
           "--threads=-1",

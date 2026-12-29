@@ -1,20 +1,20 @@
 import * as fs from "fs";
 import path from "path";
 
-import * as core from "@actions/core";
 import * as github from "@actions/github";
 import test, { ExecutionContext } from "ava";
 import * as sinon from "sinon";
 
 import * as actionsUtil from "./actions-util";
 import { createStubCodeQL } from "./codeql";
-import { ActionsEnvVars } from "./environment";
+import * as environment from "./environment";
 import { Feature } from "./feature-flags";
 import {
   checkPacksForOverlayCompatibility,
   cleanupDatabaseClusterDirectory,
   getFileCoverageInformationEnabled,
   logFileCoverageOnPrsDeprecationWarning,
+  warnIfCodeQLMayWriteCredentialsToFiles,
 } from "./init";
 import { BuiltInLanguage } from "./languages";
 import {
@@ -22,6 +22,10 @@ import {
   LoggedMessage,
   createTestConfig,
   getRecordingLogger,
+  getTestEnv,
+  initAllState,
+  mockCodeQLVersion,
+  RecordingLogger,
   setupTests,
   makeMacro,
 } from "./testing-utils";
@@ -85,7 +89,7 @@ for (const { runnerEnv, ErrorConstructor, message } of [
     `cleanupDatabaseClusterDirectory throws a ${ErrorConstructor.name} when cleanup fails on ${runnerEnv} runner`,
     async (t) => {
       await withTmpDir(async (tmpDir: string) => {
-        process.env[ActionsEnvVars.RUNNER_ENVIRONMENT] = runnerEnv;
+        process.env[environment.ActionsEnvVars.RUNNER_ENVIRONMENT] = runnerEnv;
 
         const dbLocation = path.resolve(tmpDir, "dbs");
         fs.mkdirSync(dbLocation, { recursive: true });
@@ -546,7 +550,7 @@ test.serial(
 test.serial(
   "file coverage deprecation warning for org-owned repo with default setup recommends repo property",
   (t) => {
-    const exportVariableStub = sinon.stub(core, "exportVariable");
+    const exportEnvVarStub = sinon.stub(environment, "exportEnvVar");
     sinon.stub(actionsUtil, "isDefaultSetup").returns(true);
     github.context.payload = {
       repository: {
@@ -566,14 +570,14 @@ test.serial(
         'with the name `github-codeql-file-coverage-on-prs` and the type "True/false", then set this property to ' +
         "`true` in the repository's settings.",
     );
-    t.true(exportVariableStub.calledOnce);
+    t.true(exportEnvVarStub.calledOnce);
   },
 );
 
 test.serial(
   "file coverage deprecation warning for org-owned repo with advanced setup recommends env var and repo property",
   (t) => {
-    const exportVariableStub = sinon.stub(core, "exportVariable");
+    const exportEnvVarStub = sinon.stub(environment, "exportEnvVar");
     sinon.stub(actionsUtil, "isDefaultSetup").returns(false);
     github.context.payload = {
       repository: {
@@ -594,14 +598,14 @@ test.serial(
         'with the name `github-codeql-file-coverage-on-prs` and the type "True/false", then set this property to ' +
         "`true` in the repository's settings.",
     );
-    t.true(exportVariableStub.calledOnce);
+    t.true(exportEnvVarStub.calledOnce);
   },
 );
 
 test.serial(
   "file coverage deprecation warning for user-owned repo with default setup recommends advanced setup",
   (t) => {
-    const exportVariableStub = sinon.stub(core, "exportVariable");
+    const exportEnvVarStub = sinon.stub(environment, "exportEnvVar");
     sinon.stub(actionsUtil, "isDefaultSetup").returns(true);
     github.context.payload = {
       repository: {
@@ -620,14 +624,14 @@ test.serial(
         "To opt out of this change, switch to an advanced setup workflow and " +
         "set the `CODEQL_ACTION_FILE_COVERAGE_ON_PRS` environment variable to `true`.",
     );
-    t.true(exportVariableStub.calledOnce);
+    t.true(exportEnvVarStub.calledOnce);
   },
 );
 
 test.serial(
   "file coverage deprecation warning for user-owned repo with advanced setup recommends env var",
   (t) => {
-    const exportVariableStub = sinon.stub(core, "exportVariable");
+    const exportEnvVarStub = sinon.stub(environment, "exportEnvVar");
     sinon.stub(actionsUtil, "isDefaultSetup").returns(false);
     github.context.payload = {
       repository: {
@@ -645,14 +649,14 @@ test.serial(
         "to improve analysis performance. File coverage information will still be computed on non-PR analyses.\n\n" +
         "To opt out of this change, set the `CODEQL_ACTION_FILE_COVERAGE_ON_PRS` environment variable to `true`.",
     );
-    t.true(exportVariableStub.calledOnce);
+    t.true(exportEnvVarStub.calledOnce);
   },
 );
 
 test.serial(
   "file coverage deprecation warning for unknown owner type with default setup recommends advanced setup",
   (t) => {
-    const exportVariableStub = sinon.stub(core, "exportVariable");
+    const exportEnvVarStub = sinon.stub(environment, "exportEnvVar");
     sinon.stub(actionsUtil, "isDefaultSetup").returns(true);
     github.context.payload = { repository: undefined };
     const messages: LoggedMessage[] = [];
@@ -666,14 +670,14 @@ test.serial(
         "To opt out of this change, switch to an advanced setup workflow and " +
         "set the `CODEQL_ACTION_FILE_COVERAGE_ON_PRS` environment variable to `true`.",
     );
-    t.true(exportVariableStub.calledOnce);
+    t.true(exportEnvVarStub.calledOnce);
   },
 );
 
 test.serial(
   "file coverage deprecation warning for unknown owner type with advanced setup recommends env var",
   (t) => {
-    const exportVariableStub = sinon.stub(core, "exportVariable");
+    const exportEnvVarStub = sinon.stub(environment, "exportEnvVar");
     sinon.stub(actionsUtil, "isDefaultSetup").returns(false);
     github.context.payload = { repository: undefined };
     const messages: LoggedMessage[] = [];
@@ -686,7 +690,7 @@ test.serial(
         "to improve analysis performance. File coverage information will still be computed on non-PR analyses.\n\n" +
         "To opt out of this change, set the `CODEQL_ACTION_FILE_COVERAGE_ON_PRS` environment variable to `true`.",
     );
-    t.true(exportVariableStub.calledOnce);
+    t.true(exportEnvVarStub.calledOnce);
   },
 );
 
@@ -695,10 +699,67 @@ test.serial(
   (t) => {
     process.env["CODEQL_ACTION_DID_LOG_FILE_COVERAGE_ON_PRS_DEPRECATION"] =
       "true";
-    const exportVariableStub = sinon.stub(core, "exportVariable");
+    const exportEnvVarStub = sinon.stub(environment, "exportEnvVar");
     const messages: LoggedMessage[] = [];
     logFileCoverageOnPrsDeprecationWarning(getRecordingLogger(messages));
     t.is(messages.length, 0);
-    t.true(exportVariableStub.notCalled);
+    t.true(exportEnvVarStub.notCalled);
   },
 );
+
+for (const { version, shouldWarn } of [
+  { version: "2.27.6", shouldWarn: true },
+  // Nightly builds of 2.27.7 may not contain all the changes in the 2.27.7 release.
+  { version: "2.27.7+202612092225", shouldWarn: true },
+  { version: "2.27.7", shouldWarn: false },
+]) {
+  test(`warnIfCodeQLMayWriteCredentialsToFiles ${shouldWarn ? "warns" : "doesn't warn"} for CodeQL CLI ${version}`, async (t) => {
+    const logger = new RecordingLogger();
+
+    await warnIfCodeQLMayWriteCredentialsToFiles(
+      initAllState({ logger }),
+      mockCodeQLVersion(version),
+    );
+
+    t.deepEqual(
+      logger.messages.filter((message) => message.type === "warning"),
+      shouldWarn
+        ? [
+            {
+              type: "warning",
+              message:
+                "CodeQL CLI versions before 2.27.7 may expose credentials to later steps in the job " +
+                "or write them to files on the runner if you use the 'registries' or " +
+                "'external-repository-token' inputs of the 'init' action or set the " +
+                "CODEQL_REGISTRIES_AUTH or CODEQL_EXTERNAL_REPOSITORY_TOKEN environment variables. " +
+                "Update to CodeQL CLI 2.27.7 or later. If you have specified the CLI version using " +
+                "the 'tools' input of the 'init' action, you can remove this input to use the " +
+                "default version. To suppress this warning, set the " +
+                "CODEQL_ACTION_SUPPRESS_GHSA_R4RR_X8P7_QV2X_WARNING environment variable to " +
+                "'true'. For more information, see " +
+                "https://github.com/github/codeql-action/security/advisories/GHSA-r4rr-x8p7-qv2x",
+            },
+          ]
+        : [],
+    );
+  });
+}
+
+test("warnIfCodeQLMayWriteCredentialsToFiles doesn't warn for CodeQL CLI 2.27.6 when the warning is suppressed", async (t) => {
+  const logger = new RecordingLogger();
+
+  await warnIfCodeQLMayWriteCredentialsToFiles(
+    initAllState({
+      logger,
+      env: getTestEnv({
+        [environment.EnvVar.SUPPRESS_GHSA_R4RR_X8P7_QV2X_WARNING]: "true",
+      }),
+    }),
+    mockCodeQLVersion("2.27.6"),
+  );
+
+  t.deepEqual(
+    logger.messages.filter((message) => message.type === "warning"),
+    [],
+  );
+});

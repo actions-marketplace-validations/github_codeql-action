@@ -1,3 +1,6 @@
+import * as fs from "fs";
+import * as path from "path";
+
 import * as core from "@actions/core";
 import test, { ExecutionContext } from "ava";
 import * as sinon from "sinon";
@@ -8,19 +11,24 @@ import * as apiClient from "./api-client";
 import * as codeql from "./codeql";
 import * as configUtils from "./config-utils";
 import * as debugArtifacts from "./debug-artifacts";
-import { EnvVar } from "./environment";
+import { getTempDiagnosticsRoot } from "./diagnostics";
+import { ActionsEnvVars, EnvVar } from "./environment";
 import { Feature } from "./feature-flags";
+import { setUpFeatureFlagTests } from "./feature-flags/testing-util";
 import * as initActionPostHelper from "./init-action-post-helper";
-import { getRunnerLogger } from "./logging";
 import { OverlayDatabaseMode } from "./overlay/overlay-database-mode";
 import * as overlayStatus from "./overlay/status";
 import { parseRepositoryNwo } from "./repository";
+import { JobStatus } from "./status-report";
 import {
   createFeatures,
   createTestConfig,
   DEFAULT_ACTIONS_VARS,
+  getCodeQLForTesting,
+  getTestEnv,
   makeMacro,
   makeVersionInfo,
+  mockCodeQLVersion,
   RecordingLogger,
   setupActionsVars,
   setupTests,
@@ -32,6 +40,47 @@ import * as workflow from "./workflow";
 const NUM_BYTES_PER_GIB = 1024 * 1024 * 1024;
 
 setupTests(test);
+
+test.serial("generateFailedSarif picks up unwritten diagnostics", async (t) =>
+  util.withTmpDir(async (tmpDir) => {
+    const logger = new RecordingLogger();
+
+    const tempDiagDir = getTempDiagnosticsRoot(tmpDir);
+    fs.mkdirSync(tempDiagDir, { recursive: true });
+
+    const codeqlObject = await getCodeQLForTesting();
+    const diagnosticsExport = sinon
+      .stub(codeqlObject, "diagnosticsExport")
+      .resolves();
+
+    sinon.stub(codeql, "getCodeQL").resolves(codeqlObject);
+
+    const sarifFile = path.join(tmpDir, "failed.sarif");
+    const result = await initActionPostHelper.generateFailedSarif(
+      logger,
+      createFeatures([Feature.ExportDiagnosticsEnabled]),
+      createTestConfig({
+        tempDir: tmpDir,
+        // Explicitly undefined to ensure we get the "no database" path.
+        dbLocation: undefined,
+      }),
+      "category",
+      "",
+      sarifFile,
+    );
+
+    t.truthy(result);
+    t.is(diagnosticsExport.callCount, 1);
+    t.true(
+      diagnosticsExport.calledOnceWith(
+        sarifFile,
+        "category",
+        sinon.match.any,
+        tempDiagDir,
+      ),
+    );
+  }),
+);
 
 test.serial("init-post action with debug mode off", async (t) => {
   return await util.withTmpDir(async (tmpDir) => {
@@ -58,7 +107,9 @@ test.serial("init-post action with debug mode off", async (t) => {
       createTestConfig({ debugMode: false }),
       parseRepositoryNwo("github/codeql-action"),
       createFeatures([]),
-      getRunnerLogger(true),
+      "success",
+      getTestEnv(),
+      new RecordingLogger(),
     );
 
     t.assert(uploadAllAvailableDebugArtifactsSpy.notCalled);
@@ -66,27 +117,317 @@ test.serial("init-post action with debug mode off", async (t) => {
   });
 });
 
-test.serial("init-post action with debug mode on", async (t) => {
-  return await util.withTmpDir(async (tmpDir) => {
-    setupActionsVars(tmpDir, tmpDir);
+for (const version of ["2.27.6", "2.27.7", "2.28.0"]) {
+  test.serial(
+    `init-post action with debug mode on and CodeQL CLI ${version}`,
+    async (t) => {
+      return await util.withTmpDir(async (tmpDir) => {
+        const uploadAllAvailableDebugArtifactsSpy = sinon.spy();
+        const printDebugLogsSpy = sinon.spy();
+        const logger = new RecordingLogger();
+        const features = setUpFeatureFlagTests(tmpDir, logger, {
+          type: util.GitHubVariant.GHES,
+          version: "3.0.0",
+        });
+        delete process.env["CODEQL_ACTION_DEBUG_ARTIFACTS"];
+        const getValueSpy = sinon.spy(features, "getValue");
+        const codeqlObject = mockCodeQLVersion(version);
+        const versionCheckSpy = sinon.spy(codeqlObject, "isVersionAtLeast");
 
-    const uploadAllAvailableDebugArtifactsSpy = sinon.spy();
-    const printDebugLogsSpy = sinon.spy();
+        await initActionPostHelper.uploadFailureInfo(
+          uploadAllAvailableDebugArtifactsSpy,
+          printDebugLogsSpy,
+          codeqlObject,
+          createTestConfig({ debugMode: true }),
+          parseRepositoryNwo("github/codeql-action"),
+          features,
+          "success",
+          getTestEnv(),
+          logger,
+        );
 
-    await initActionPostHelper.uploadFailureInfo(
-      uploadAllAvailableDebugArtifactsSpy,
-      printDebugLogsSpy,
-      codeql.createStubCodeQL({}),
-      createTestConfig({ debugMode: true }),
-      parseRepositoryNwo("github/codeql-action"),
-      createFeatures([]),
-      getRunnerLogger(true),
-    );
+        const shouldUpload = version !== "2.27.6";
+        t.is(
+          uploadAllAvailableDebugArtifactsSpy.callCount,
+          shouldUpload ? 1 : 0,
+        );
+        t.true(
+          getValueSpy.calledOnceWith(Feature.DebugArtifacts, codeqlObject),
+        );
+        t.true(versionCheckSpy.calledOnceWith("2.27.7"));
+        t.true(printDebugLogsSpy.calledOnce);
+        t.deepEqual(
+          logger.messages.filter((message) => message.type === "warning"),
+          shouldUpload
+            ? []
+            : [
+                {
+                  type: "warning",
+                  message:
+                    "Skipping producing debug artifacts because they require a CodeQL CLI release of 2.27.7 or later.",
+                },
+              ],
+        );
+      });
+    },
+  );
+}
 
-    t.assert(uploadAllAvailableDebugArtifactsSpy.called);
-    t.assert(printDebugLogsSpy.called);
-  });
-});
+for (const { version, shouldUpload } of [
+  // Nightly builds of 2.27.7 may not contain all the changes in the 2.27.7 release.
+  { version: "2.27.7+202612092225", shouldUpload: false },
+  { version: "2.27.8+202612162225", shouldUpload: true },
+]) {
+  test.serial(
+    `init-post action with debug mode on ${shouldUpload ? "uploads" : "skips"} debug artifacts for CodeQL CLI nightly build ${version}`,
+    async (t) => {
+      return await util.withTmpDir(async (tmpDir) => {
+        const uploadAllAvailableDebugArtifactsSpy = sinon.spy();
+        const logger = new RecordingLogger();
+        const features = setUpFeatureFlagTests(tmpDir, logger, {
+          type: util.GitHubVariant.GHES,
+          version: "3.0.0",
+        });
+        delete process.env["CODEQL_ACTION_DEBUG_ARTIFACTS"];
+        const codeqlObject = mockCodeQLVersion(version);
+        const versionCheckSpy = sinon.spy(codeqlObject, "isVersionAtLeast");
+
+        await initActionPostHelper.uploadFailureInfo(
+          uploadAllAvailableDebugArtifactsSpy,
+          sinon.spy(),
+          codeqlObject,
+          createTestConfig({ debugMode: true }),
+          parseRepositoryNwo("github/codeql-action"),
+          features,
+          "success",
+          getTestEnv(),
+          logger,
+        );
+
+        t.is(
+          uploadAllAvailableDebugArtifactsSpy.callCount,
+          shouldUpload ? 1 : 0,
+        );
+        t.true(versionCheckSpy.calledOnceWith("2.27.7"));
+        t.deepEqual(
+          logger.messages.filter((message) => message.type === "warning"),
+          shouldUpload
+            ? []
+            : [
+                {
+                  type: "warning",
+                  message:
+                    "Skipping producing debug artifacts because they require a CodeQL CLI release of 2.27.7 or later.",
+                },
+              ],
+        );
+      });
+    },
+  );
+}
+
+test.serial(
+  "init-post skips debug artifact upload if the feature is disabled",
+  async (t) => {
+    await util.withTmpDir(async (tmpDir) => {
+      const uploadAllAvailableDebugArtifactsSpy = sinon.spy();
+      const printDebugLogsSpy = sinon.spy();
+      const logger = new RecordingLogger();
+      const features = setUpFeatureFlagTests(tmpDir, logger, {
+        type: util.GitHubVariant.GHES,
+        version: "3.0.0",
+      });
+      process.env["CODEQL_ACTION_DEBUG_ARTIFACTS"] = "false";
+      const getValueSpy = sinon.spy(features, "getValue");
+      const codeqlObject = mockCodeQLVersion("2.27.7");
+      const versionCheckSpy = sinon.spy(codeqlObject, "isVersionAtLeast");
+
+      await initActionPostHelper.uploadFailureInfo(
+        uploadAllAvailableDebugArtifactsSpy,
+        printDebugLogsSpy,
+        codeqlObject,
+        createTestConfig({ debugMode: true }),
+        parseRepositoryNwo("github/codeql-action"),
+        features,
+        "success",
+        getTestEnv(),
+        logger,
+      );
+
+      t.true(uploadAllAvailableDebugArtifactsSpy.notCalled);
+      t.true(printDebugLogsSpy.calledOnce);
+      t.true(getValueSpy.calledOnceWith(Feature.DebugArtifacts, codeqlObject));
+      t.true(versionCheckSpy.notCalled);
+      t.deepEqual(
+        logger.messages.filter((message) => message.type === "warning"),
+        [
+          {
+            type: "warning",
+            message:
+              "Skipping producing debug artifacts because this feature has been disabled.",
+          },
+        ],
+      );
+    });
+  },
+);
+
+test.serial(
+  "init-post skips debug artifact upload for CodeQL CLI 2.27.6 even if the feature is enabled by an environment variable",
+  async (t) => {
+    await util.withTmpDir(async (tmpDir) => {
+      const uploadAllAvailableDebugArtifactsSpy = sinon.spy();
+      const logger = new RecordingLogger();
+      const features = setUpFeatureFlagTests(tmpDir, logger, {
+        type: util.GitHubVariant.GHES,
+        version: "3.0.0",
+      });
+      process.env["CODEQL_ACTION_DEBUG_ARTIFACTS"] = "true";
+
+      await initActionPostHelper.uploadFailureInfo(
+        uploadAllAvailableDebugArtifactsSpy,
+        sinon.spy(),
+        mockCodeQLVersion("2.27.6"),
+        createTestConfig({ debugMode: true }),
+        parseRepositoryNwo("github/codeql-action"),
+        features,
+        "success",
+        getTestEnv(),
+        logger,
+      );
+
+      t.true(uploadAllAvailableDebugArtifactsSpy.notCalled);
+      t.deepEqual(
+        logger.messages.filter((message) => message.type === "warning"),
+        [
+          {
+            type: "warning",
+            message:
+              "Skipping producing debug artifacts because they require a CodeQL CLI release of 2.27.7 or later.",
+          },
+        ],
+      );
+    });
+  },
+);
+
+test.serial(
+  "init-post propagates a failed debug artifact feature check",
+  async (t) => {
+    await util.withTmpDir(async (tmpDir) => {
+      setupActionsVars(tmpDir, tmpDir);
+
+      const uploadAllAvailableDebugArtifactsSpy = sinon.spy();
+      const printDebugLogsSpy = sinon.spy();
+      const logger = new RecordingLogger();
+      const features = createFeatures([]);
+      sinon
+        .stub(features, "getValue")
+        .rejects(new Error("Feature check failed"));
+
+      await t.throwsAsync(
+        initActionPostHelper.uploadFailureInfo(
+          uploadAllAvailableDebugArtifactsSpy,
+          printDebugLogsSpy,
+          mockCodeQLVersion("2.27.7"),
+          createTestConfig({ debugMode: true }),
+          parseRepositoryNwo("github/codeql-action"),
+          features,
+          "success",
+          getTestEnv(),
+          logger,
+        ),
+        { message: "Feature check failed" },
+      );
+
+      t.true(uploadAllAvailableDebugArtifactsSpy.notCalled);
+      t.true(printDebugLogsSpy.notCalled);
+      t.deepEqual(
+        logger.messages.filter((message) => message.type === "warning"),
+        [],
+      );
+    });
+  },
+);
+
+test.serial(
+  "init-post cleans up the database cluster on self-hosted runners if the debug artifact feature check fails",
+  async (t) => {
+    await util.withTmpDir(async (tmpDir) => {
+      setupActionsVars(tmpDir, tmpDir);
+      process.env[ActionsEnvVars.RUNNER_ENVIRONMENT] = "self-hosted";
+      const dbLocation = path.join(tmpDir, "codeql_databases");
+      fs.mkdirSync(dbLocation);
+
+      const features = createFeatures([]);
+      sinon
+        .stub(features, "getValue")
+        .rejects(new Error("Feature check failed"));
+
+      await t.throwsAsync(
+        initActionPostHelper.uploadFailureInfo(
+          sinon.spy(),
+          sinon.spy(),
+          mockCodeQLVersion("2.27.7"),
+          createTestConfig({ debugMode: true, dbLocation }),
+          parseRepositoryNwo("github/codeql-action"),
+          features,
+          "success",
+          getTestEnv(),
+          new RecordingLogger(),
+        ),
+        { message: "Feature check failed" },
+      );
+
+      t.false(fs.existsSync(dbLocation));
+    });
+  },
+);
+
+test.serial(
+  "init-post propagates a failed debug artifact version check",
+  async (t) => {
+    return await util.withTmpDir(async (tmpDir) => {
+      const uploadAllAvailableDebugArtifactsSpy = sinon.spy();
+      const printDebugLogsSpy = sinon.spy();
+      const logger = new RecordingLogger();
+      const features = setUpFeatureFlagTests(tmpDir, logger, {
+        type: util.GitHubVariant.GHES,
+        version: "3.0.0",
+      });
+      delete process.env["CODEQL_ACTION_DEBUG_ARTIFACTS"];
+      const getValueSpy = sinon.spy(features, "getValue");
+      const codeqlObject = codeql.createStubCodeQL({
+        isVersionAtLeast: sinon
+          .stub()
+          .rejects(new Error("Version check failed")),
+      });
+
+      await t.throwsAsync(
+        initActionPostHelper.uploadFailureInfo(
+          uploadAllAvailableDebugArtifactsSpy,
+          printDebugLogsSpy,
+          codeqlObject,
+          createTestConfig({ debugMode: true }),
+          parseRepositoryNwo("github/codeql-action"),
+          features,
+          "success",
+          getTestEnv(),
+          logger,
+        ),
+        { message: "Version check failed" },
+      );
+
+      t.true(uploadAllAvailableDebugArtifactsSpy.notCalled);
+      t.true(printDebugLogsSpy.notCalled);
+      t.true(getValueSpy.calledOnceWith(Feature.DebugArtifacts, codeqlObject));
+      t.deepEqual(
+        logger.messages.filter((message) => message.type === "warning"),
+        [],
+      );
+    });
+  },
+);
 
 test.serial(
   "uploads failed SARIF run with `diagnostics export` if feature flag is off",
@@ -375,7 +716,9 @@ test.serial(
         }),
         parseRepositoryNwo("github/codeql-action"),
         createFeatures([Feature.OverlayAnalysisStatusSave]),
-        getRunnerLogger(true),
+        "success",
+        getTestEnv(),
+        new RecordingLogger(),
       );
 
       t.true(
@@ -443,7 +786,9 @@ test.serial(
         }),
         parseRepositoryNwo("github/codeql-action"),
         createFeatures([]),
-        getRunnerLogger(true),
+        "success",
+        getTestEnv(),
+        new RecordingLogger(),
       );
 
       t.true(
@@ -457,8 +802,13 @@ test.serial(
 test.serial("does not save overlay status when build successful", async (t) => {
   return await util.withTmpDir(async (tmpDir) => {
     setupActionsVars(tmpDir, tmpDir);
-    // Mark analyze as having completed successfully.
+    // Mark analyze as having completed successfully. `tryUploadSarifIfRunFailed` reads this from
+    // the process environment, while `recordOverlayStatus` reads it from the environment it is
+    // given.
     process.env[EnvVar.ANALYZE_DID_COMPLETE_SUCCESSFULLY] = "true";
+    const env = getTestEnv({
+      [EnvVar.ANALYZE_DID_COMPLETE_SUCCESSFULLY]: "true",
+    });
 
     sinon.stub(util, "checkDiskUsage").resolves({
       numAvailableBytes: 100 * NUM_BYTES_PER_GIB,
@@ -480,7 +830,9 @@ test.serial("does not save overlay status when build successful", async (t) => {
       }),
       parseRepositoryNwo("github/codeql-action"),
       createFeatures([Feature.OverlayAnalysisStatusSave]),
-      getRunnerLogger(true),
+      "success",
+      env,
+      new RecordingLogger(),
     );
 
     t.true(
@@ -517,7 +869,9 @@ test.serial(
         }),
         parseRepositoryNwo("github/codeql-action"),
         createFeatures([]),
-        getRunnerLogger(true),
+        "success",
+        getTestEnv(),
+        new RecordingLogger(),
       );
 
       t.true(
@@ -525,6 +879,137 @@ test.serial(
         "saveOverlayStatus should not be called when overlay is not enabled",
       );
     });
+  },
+);
+
+/**
+ * Runs `uploadFailureInfo` for an overlay-base job that did not complete successfully, with the
+ * given job status from the Actions runtime environment.
+ */
+async function runOverlayPostStep({
+  jobStatus,
+  codeQlReportedError = false,
+}: {
+  jobStatus: string | undefined;
+  codeQlReportedError?: boolean;
+}) {
+  return await util.withTmpDir(async (tmpDir) => {
+    setupActionsVars(tmpDir, tmpDir);
+    delete process.env[EnvVar.ANALYZE_DID_COMPLETE_SUCCESSFULLY];
+    const env = getTestEnv(
+      codeQlReportedError
+        ? { [EnvVar.JOB_STATUS]: JobStatus.FailureStatus }
+        : {},
+    );
+
+    sinon.stub(util, "checkDiskUsage").resolves({
+      numAvailableBytes: 100 * NUM_BYTES_PER_GIB,
+      numTotalBytes: 200 * NUM_BYTES_PER_GIB,
+    });
+
+    const saveOverlayStatusStub = sinon
+      .stub(overlayStatus, "saveOverlayStatus")
+      .resolves(true);
+
+    await initActionPostHelper.uploadFailureInfo(
+      sinon.spy(),
+      sinon.spy(),
+      codeql.createStubCodeQL({}),
+      createTestConfig({
+        debugMode: false,
+        languages: ["javascript"],
+        overlayDatabaseMode: OverlayDatabaseMode.OverlayBase,
+      }),
+      parseRepositoryNwo("github/codeql-action"),
+      createFeatures([Feature.OverlayAnalysisStatusSave]),
+      jobStatus,
+      env,
+      new RecordingLogger(),
+    );
+
+    return { saveOverlayStatusStub };
+  });
+}
+
+test.serial(
+  "does not save overlay status when the job was cancelled",
+  async (t) => {
+    const { saveOverlayStatusStub } = await runOverlayPostStep({
+      jobStatus: "cancelled",
+    });
+
+    t.true(
+      saveOverlayStatusStub.notCalled,
+      "a cancellation tells us nothing about whether the analysis would have succeeded",
+    );
+  },
+);
+
+test.serial(
+  "does not save overlay status when the job status is not recognised",
+  async (t) => {
+    const { saveOverlayStatusStub } = await runOverlayPostStep({
+      jobStatus: "some-new-status",
+    });
+
+    t.true(
+      saveOverlayStatusStub.notCalled,
+      "a status we do not recognise tells us nothing about whether the analysis would have succeeded",
+    );
+  },
+);
+
+test.serial(
+  "does not save overlay status when the job status is unavailable",
+  async (t) => {
+    const { saveOverlayStatusStub } = await runOverlayPostStep({
+      jobStatus: undefined,
+    });
+
+    t.true(
+      saveOverlayStatusStub.notCalled,
+      "without a job status we cannot tell whether the analysis would have succeeded",
+    );
+  },
+);
+
+test.serial(
+  "saves overlay status when the job failed rather than being cancelled",
+  async (t) => {
+    const { saveOverlayStatusStub } = await runOverlayPostStep({
+      jobStatus: "failure",
+    });
+
+    t.true(
+      saveOverlayStatusStub.calledOnce,
+      "a failed job indicates that the analysis itself failed",
+    );
+  },
+);
+
+test.serial("saves overlay status when the job succeeded", async (t) => {
+  const { saveOverlayStatusStub } = await runOverlayPostStep({
+    jobStatus: "success",
+  });
+
+  t.true(
+    saveOverlayStatusStub.calledOnce,
+    "the analysis did not complete successfully even though the job as a whole succeeded",
+  );
+});
+
+test.serial(
+  "saves overlay status when a CodeQL Action reported an error before the run was cancelled",
+  async (t) => {
+    const { saveOverlayStatusStub } = await runOverlayPostStep({
+      jobStatus: "cancelled",
+      codeQlReportedError: true,
+    });
+
+    t.true(
+      saveOverlayStatusStub.calledOnce,
+      "the analysis genuinely failed, even though the run was later cancelled",
+    );
   },
 );
 
@@ -587,7 +1072,7 @@ async function testFailedSarifUpload(
     .withArgs("matrix")
     .returns(JSON.stringify(matrix));
 
-  const codeqlObject = await codeql.getCodeQLForTesting();
+  const codeqlObject = await getCodeQLForTesting();
   sinon.stub(codeql, "getCodeQL").resolves(codeqlObject);
   sinon.stub(codeqlObject, "getVersion").resolves(makeVersionInfo("2.17.6"));
   const databaseExportDiagnosticsStub = sinon.stub(
@@ -614,7 +1099,7 @@ async function testFailedSarifUpload(
     config,
     parseRepositoryNwo("github/codeql-action"),
     createFeatures(features),
-    getRunnerLogger(true),
+    new RecordingLogger(),
   );
   if (expectUpload) {
     t.deepEqual(result, {
@@ -643,6 +1128,7 @@ async function testFailedSarifUpload(
     }
     t.true(
       uploadFiles.calledOnceWith(
+        config,
         sinon.match.string,
         sinon.match.string,
         category,
@@ -682,7 +1168,7 @@ async function mockRiskAssessmentEnv(matrix: string) {
     .stub(apiClient, "getGitHubVersion")
     .resolves({ type: util.GitHubVariant.GHES, version: "3.0.0" });
 
-  const codeqlObject = await codeql.getCodeQLForTesting();
+  const codeqlObject = await getCodeQLForTesting();
   const databaseExportDiagnostics = sinon
     .stub(codeqlObject, "databaseExportDiagnostics")
     .resolves();
